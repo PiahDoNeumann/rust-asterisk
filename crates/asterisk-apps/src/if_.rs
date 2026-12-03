@@ -4,7 +4,7 @@
 //! in the dialplan using If/ElseIf/Else/EndIf blocks and GotoIf()
 //! for single-line conditional jumps.
 
-use crate::goto::GotoTarget;
+use crate::goto::{resolve_priority, GotoTarget};
 use crate::{DialplanApp, PbxExecResult};
 use asterisk_core::channel::Channel;
 use tracing::{debug, info, warn};
@@ -62,18 +62,7 @@ impl AppGotoIf {
                 if let Some(ext) = &goto_target.extension {
                     channel.exten = ext.clone();
                 }
-                let priority: i32 = match goto_target.priority.parse::<i32>() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        if goto_target.priority.eq_ignore_ascii_case("n") {
-                            channel.priority + 1
-                        } else {
-                            warn!("GotoIf: unknown priority label '{}', using 1", goto_target.priority);
-                            1
-                        }
-                    }
-                };
-                channel.priority = priority;
+                channel.priority = resolve_priority(channel, &goto_target.priority, "GotoIf");
             } else {
                 warn!("GotoIf: could not parse label '{}'", label);
                 return PbxExecResult::Failed;

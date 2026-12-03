@@ -5,6 +5,7 @@
 
 use crate::{DialplanApp, PbxExecResult};
 use asterisk_core::channel::Channel;
+use asterisk_core::pbx::{get_global_dialplan, Dialplan};
 use tracing::{info, warn};
 
 /// A parsed dialplan goto target.
@@ -95,29 +96,45 @@ impl AppGoto {
             channel.exten = ext.clone();
         }
 
-        // Parse priority: can be a number or a label like "n" (next)
-        let priority: i32 = match target.priority.parse::<i32>() {
-            Ok(p) => p,
-            Err(_) => {
-                // Label-based priority -- "n" means next, for now treat
-                // unknown labels as priority 1
-                if target.priority.eq_ignore_ascii_case("n") {
-                    channel.priority + 1
-                } else {
-                    warn!("Goto: unknown priority label '{}', using 1", target.priority);
-                    1
-                }
-            }
-        };
-        channel.priority = priority;
+        channel.priority = resolve_priority(channel, &target.priority, "Goto");
 
         PbxExecResult::Success
     }
 }
 
+/// Find the priority number carrying `label` in the extension matching
+/// `exten` in `context`.
+pub fn label_priority(dp: &Dialplan, context: &str, exten: &str, label: &str) -> Option<i32> {
+    let (_, ext) = dp.find_extension(context, exten)?;
+    ext.priorities
+        .values()
+        .find(|p| p.label.as_deref() == Some(label))
+        .map(|p| p.priority)
+}
+
+/// Resolve a Goto priority argument against the channel's (already updated)
+/// context and extension: a number, "n" (next), or a label from the global
+/// dialplan. Unknown labels fall back to priority 1.
+pub fn resolve_priority(channel: &Channel, priority: &str, app: &str) -> i32 {
+    if let Ok(p) = priority.parse::<i32>() {
+        return p;
+    }
+    if priority.eq_ignore_ascii_case("n") {
+        return channel.priority + 1;
+    }
+    if let Some(dp) = get_global_dialplan() {
+        if let Some(p) = label_priority(&dp, &channel.context, &channel.exten, priority) {
+            return p;
+        }
+    }
+    warn!("{}: unknown priority label '{}', using 1", app, priority);
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asterisk_core::pbx::{Extension, Priority};
 
     #[test]
     fn test_goto_target_priority_only() {
@@ -148,5 +165,18 @@ mod tests {
         let mut channel = Channel::new("SIP/test-001");
         let result = AppGoto::exec(&mut channel, "default,s,1").await;
         assert_eq!(result, PbxExecResult::Success);
+    }
+
+    #[test]
+    fn test_label_priority_lookup() {
+        let mut dp = Dialplan::new();
+        let mut ext = Extension::new("506");
+        for (n, label) in [(1, None), (2, None), (3, Some("lab".to_string()))] {
+            ext.add_priority(Priority { priority: n, app: "NoOp".into(), app_data: String::new(), label });
+        }
+        dp.add_extension("default", ext);
+        assert_eq!(label_priority(&dp, "default", "506", "lab"), Some(3));
+        assert_eq!(label_priority(&dp, "default", "506", "nope"), None);
+        assert_eq!(label_priority(&dp, "default", "999", "lab"), None);
     }
 }
