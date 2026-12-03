@@ -2042,6 +2042,11 @@ async fn startup_sequence(config_dir: &str, dirs: &AsteriskDirs) -> Result<(), S
         debug!("  Application: {}", name);
     }
 
+    let queues_path = std::path::Path::new(config_dir).join("queues.conf");
+    if let Ok(content) = std::fs::read_to_string(&queues_path) {
+        asterisk_apps::queue::load_queues_conf(&content);
+    }
+
     info!("Loading dialplan functions...");
     let func_registry = asterisk_funcs::FuncRegistry::with_builtins();
     func_registry.register_into_core(&asterisk_core::FUNC_REGISTRY);

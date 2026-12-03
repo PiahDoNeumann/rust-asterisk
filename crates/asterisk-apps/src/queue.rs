@@ -1131,6 +1131,153 @@ impl QueueResult {
 }
 
 // ---------------------------------------------------------------------------
+// Minimal ringall queue (what the dialplan application runs)
+// ---------------------------------------------------------------------------
+
+/// Load queues and their static members from the text of `queues.conf`.
+///
+/// Only `strategy`, `timeout`, `retry` and `member` are read, and every queue
+/// rings all of its members at once.
+pub fn load_queues_conf(content: &str) {
+    let mut queue: Option<Arc<RwLock<CallQueue>>> = None;
+    for line in content.lines() {
+        let line = line.split(';').next().unwrap_or("").trim();
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.split(']').next()) {
+            queue = (section != "general")
+                .then(|| AppQueue::register_queue(section, QueueStrategy::RingAll));
+            continue;
+        }
+        let (Some(queue), Some((key, value))) = (&queue, line.split_once('=')) else {
+            continue;
+        };
+        let value = value.trim_start_matches('>').trim();
+        let mut q = queue.write();
+        match key.trim() {
+            "member" => {
+                let interface = value.split(',').next().unwrap_or("").trim();
+                if !interface.is_empty() {
+                    q.add_member(interface.to_string(), interface.to_string(), 0);
+                }
+            }
+            "timeout" => {
+                if let Ok(secs) = value.parse() {
+                    q.member_timeout = Duration::from_secs(secs);
+                }
+            }
+            "retry" => {
+                if let Ok(secs) = value.parse() {
+                    q.retry_interval = Duration::from_secs(secs);
+                }
+            }
+            "strategy" if value != "ringall" => {
+                warn!("Queue '{}': strategy '{}' not supported, using ringall", q.name, value);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the caller has hung up. The SIP layer may only flag the store copy.
+fn caller_gone(channel: &Channel) -> bool {
+    channel.state == ChannelState::Down
+        || channel.check_hangup()
+        || asterisk_core::channel_store::find_by_name(&channel.name)
+            .is_some_and(|c| c.lock().check_hangup())
+}
+
+impl AppQueue {
+    /// Ring all members of a queue until one answers or the queue times out.
+    ///
+    /// Arguments: `queue[,options[,URL[,announce[,timeout]]]]`. Only the `c`
+    /// option is honoured. There is no caller ordering, music on hold or
+    /// announcement.
+    pub async fn exec_ringall(channel: &mut Channel, args: &str) -> PbxExecResult {
+        let parts: Vec<&str> = args.split(',').map(str::trim).collect();
+        let name = parts[0];
+        if name.is_empty() {
+            warn!("Queue: queue name is required");
+            return PbxExecResult::Failed;
+        }
+        let continue_after = parts.get(1).is_some_and(|o| QueueOptions::parse(o).continue_on_hangup);
+        let timeout = parts
+            .get(4)
+            .and_then(|t| t.parse::<u64>().ok())
+            .filter(|&t| t > 0)
+            .map(Duration::from_secs);
+
+        let Some(queue) = QUEUES.get(name).map(|q| q.clone()) else {
+            warn!("Queue: no queue named '{}'", name);
+            channel.set_variable("QUEUESTATUS", QueueResult::JoinEmpty.as_status_var());
+            return PbxExecResult::Success;
+        };
+
+        // Queue() reports through QUEUESTATUS; the inner Dial must not leave
+        // its own status or cause behind.
+        let dial_status = channel.get_variable("DIALSTATUS").map(str::to_string);
+        let hangup_cause = channel.hangup_cause;
+        let start = Instant::now();
+
+        let status = loop {
+            if caller_gone(channel) {
+                break QueueResult::Abandoned;
+            }
+            let left = timeout.map(|t| t.saturating_sub(start.elapsed()));
+            if left.is_some_and(|l| l.is_zero()) {
+                break QueueResult::Timeout;
+            }
+
+            let (members, ring_time, retry) = {
+                let q = queue.read();
+                let members: Vec<&str> = q
+                    .members
+                    .iter()
+                    .filter(|m| !m.paused)
+                    .map(|m| m.interface.as_str())
+                    .collect();
+                (members.join("&"), q.member_timeout, q.retry_interval)
+            };
+
+            if !members.is_empty() {
+                let ring_time = left.map_or(ring_time, |l| l.min(ring_time));
+                let dial_args = format!("{},{}", members, ring_time.as_secs().max(1));
+                match crate::dial::AppDial::exec(channel, &dial_args).await.1 {
+                    crate::dial::DialStatus::Answer => break QueueResult::Completed,
+                    crate::dial::DialStatus::Cancel => break QueueResult::Abandoned,
+                    _ => {}
+                }
+            }
+
+            // Wait before ringing again, noticing a hangup or the timeout.
+            let pause = Instant::now();
+            while pause.elapsed() < retry.max(Duration::from_secs(1))
+                && !caller_gone(channel)
+                && !timeout.is_some_and(|t| start.elapsed() >= t)
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+
+        match dial_status {
+            Some(value) => channel.set_variable("DIALSTATUS", value),
+            None => {
+                channel.variables.remove("DIALSTATUS");
+            }
+        }
+        channel.hangup_cause = hangup_cause;
+
+        channel.set_variable("QUEUESTATUS", status.as_status_var());
+        if status == QueueResult::Abandoned {
+            return PbxExecResult::Hangup;
+        }
+        // Without 'c', the end of an answered queue call hangs up the caller.
+        if status == QueueResult::Completed && !continue_after {
+            channel.softhangup(asterisk_core::softhangup::AST_SOFTHANGUP_APPUNLOAD);
+        }
+        PbxExecResult::Success
+    }
+}
+
+// ---------------------------------------------------------------------------
 // AppQueue
 // ---------------------------------------------------------------------------
 
@@ -2675,5 +2822,43 @@ mod tests {
         // leave_when_empty only kicks callers when ALL members are unavailable,
         // but with zero members, the condition `!q.members.is_empty()` prevents it
         assert!(q.members.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ringall_tests {
+    use super::*;
+
+    #[test]
+    fn test_load_queues_conf() {
+        load_queues_conf(
+            "[general]\n[conf_q]\nstrategy=ringall ; comment\ntimeout=7\nretry=2\n\
+             member => PJSIP/200,1\nmember=PJSIP/201\n",
+        );
+        let q = QUEUES.get("conf_q").expect("queue loaded").clone();
+        let q = q.read();
+        let members: Vec<_> = q.members.iter().map(|m| m.interface.as_str()).collect();
+        assert_eq!(members, ["PJSIP/200", "PJSIP/201"]);
+        assert_eq!(q.member_timeout, Duration::from_secs(7));
+        assert_eq!(q.retry_interval, Duration::from_secs(2));
+        assert!(!QUEUES.contains_key("general"));
+    }
+
+    #[tokio::test]
+    async fn test_ringall_unknown_queue() {
+        let mut channel = Channel::new("Test/q1");
+        let result = AppQueue::exec_ringall(&mut channel, "no_such_queue").await;
+        assert_eq!(result, PbxExecResult::Success);
+        assert_eq!(channel.get_variable("QUEUESTATUS"), Some("JOINEMPTY"));
+    }
+
+    #[tokio::test]
+    async fn test_ringall_times_out_without_leaking_dial_state() {
+        load_queues_conf("[timeout_q]\nretry=1\nmember => NoSuchTech/1\n");
+        let mut channel = Channel::new("Test/q2"); channel.set_state(ChannelState::Up);
+        let result = AppQueue::exec_ringall(&mut channel, "timeout_q,,,,1").await;
+        assert_eq!(result, PbxExecResult::Success);
+        assert_eq!(channel.get_variable("QUEUESTATUS"), Some("TIMEOUT"));
+        assert_eq!(channel.get_variable("DIALSTATUS"), None);
     }
 }

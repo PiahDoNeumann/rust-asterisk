@@ -247,6 +247,13 @@ pub fn register_all_apps() {
         |channel, args| Box::pin(crate::ringing::AppProgress::exec(channel, args)),
     )));
 
+    // Queue - minimal ringall queue
+    APP_REGISTRY.register(Arc::new(AsyncAppAdapter::new(
+        "Queue",
+        "Queue a call for a call queue",
+        |channel, args| Box::pin(crate::queue::AppQueue::exec_ringall(channel, args)),
+    )));
+
     // Dial - async exec, returns (PbxExecResult, DialStatus)
     // We call the real exec and set DIALSTATUS on the channel.
     APP_REGISTRY.register(Arc::new(AsyncAppAdapter::new(
@@ -531,7 +538,6 @@ fn register_stub_apps() {
 
     // Dial, Playback, Echo, ConfBridge are registered as real adapters above
     register_stub!("Record", "Record to a file");
-    register_stub!("Queue", "Queue a call for a call queue");
     register_stub!("VoiceMail", "Leave a voicemail");
     register_stub!("Transfer", "Transfer caller to a new extension");
     register_stub!("SoftHangup", "Request a hangup on a given channel");
