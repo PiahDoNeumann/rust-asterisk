@@ -10,6 +10,35 @@ use asterisk_core::channel::Channel;
 use asterisk_types::{ChannelState, ControlFrame};
 use tracing::{debug, warn};
 
+/// The Progress() dialplan application: indicate call progress before answer.
+/// For SIP channels the driver emits `183 Session Progress` (without SDP, so
+/// no early media yet).
+pub struct AppProgress;
+
+impl AppProgress {
+    /// Execute the Progress application on a channel.
+    pub async fn exec(channel: &mut Channel, _args: &str) -> PbxExecResult {
+        let already_up = channel.state == ChannelState::Up
+            || asterisk_core::channel_store::find_by_name(&channel.name)
+                .is_some_and(|c| c.lock().state == ChannelState::Up);
+        let tech = channel.name.split('/').next().unwrap_or("").to_string();
+        if let Some(driver) = asterisk_core::channel::tech_registry::TECH_REGISTRY.find(&tech) {
+            if !already_up {
+                if let Err(e) = driver
+                    .indicate(channel, ControlFrame::Progress as i32, &[])
+                    .await
+                {
+                    warn!(
+                        "Progress: indicate failed on channel '{}': {}",
+                        channel.name, e
+                    );
+                }
+            }
+        }
+        PbxExecResult::Success
+    }
+}
+
 /// The Ringing() dialplan application.
 ///
 /// Usage in dialplan: Ringing()

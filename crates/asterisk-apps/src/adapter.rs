@@ -240,6 +240,13 @@ pub fn register_all_apps() {
         |channel, args| Box::pin(crate::ringing::AppRinging::exec(channel, args)),
     )));
 
+    // Progress - async exec (indicate 183 via the tech driver)
+    APP_REGISTRY.register(Arc::new(AsyncAppAdapter::new(
+        "Progress",
+        "Indicate progress",
+        |channel, args| Box::pin(crate::ringing::AppProgress::exec(channel, args)),
+    )));
+
     // Dial - async exec, returns (PbxExecResult, DialStatus)
     // We call the real exec and set DIALSTATUS on the channel.
     APP_REGISTRY.register(Arc::new(AsyncAppAdapter::new(
