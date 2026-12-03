@@ -1579,7 +1579,12 @@ impl AppDial {
 
         loop {
             // Check if caller hung up
-            if caller.state == ChannelState::Down || caller.check_hangup() {
+            // A CANCEL only soft-hangs the channel store copy.
+            if caller.state == ChannelState::Down
+                || caller.check_hangup()
+                || asterisk_core::channel_store::find_by_name(&caller.name)
+                    .is_some_and(|c| c.lock().check_hangup())
+            {
                 return DialResult::CallerHangup;
             }
 
