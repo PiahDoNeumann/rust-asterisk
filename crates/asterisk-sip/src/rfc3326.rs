@@ -154,6 +154,32 @@ pub fn sip_to_hangup_cause(sip_code: u32) -> u32 {
     }
 }
 
+/// Map a SIP failure status received on an outbound leg to the hangup cause
+/// Asterisk records for it (`ast_sip_hangup_sip2cause`), so `Dial` can later
+/// propagate a meaningful cause to the caller.
+pub fn sip_status_to_hangup_cause(status: u16) -> asterisk_types::HangupCause {
+    use asterisk_types::HangupCause as C;
+    match status {
+        401 | 403 | 407 | 603 => C::CallRejected,
+        404 | 485 | 604 => C::UnallocatedNumber,
+        408 => C::NoUserResponse,
+        410 => C::NumberChanged,
+        420 => C::NoRouteDestination,
+        480 | 483 => C::NoAnswer,
+        484 => C::InvalidNumberFormat,
+        486 | 600 => C::UserBusy,
+        488 | 606 => C::BearerCapNotAvail,
+        500 => C::Failure,
+        502 => C::DestinationOutOfOrder,
+        503 => C::NormalCircuitCongestion,
+        409 => C::NormalTemporaryFailure,
+        400..=499 => C::Interworking,
+        500..=599 => C::NormalCircuitCongestion,
+        600..=699 => C::Interworking,
+        _ => C::NormalClearing,
+    }
+}
+
 /// Map a Q.850 hangup cause to the SIP final response for a call that ended
 /// before it was answered (the inverse of [`sip_to_hangup_cause`]).
 ///
@@ -170,10 +196,12 @@ pub fn hangup_cause_to_sip_status(cause: u32) -> (u16, &'static str) {
         27 => (502, "Bad Gateway"),
         28 => (484, "Address Incomplete"),
         29 => (501, "Not Implemented"),
-        38 => (500, "Server Internal Error"),
+        38 | 127 | 200 => (500, "Server Internal Error"),
         34 | 41 | 42 | 44 => (503, "Service Unavailable"),
         57 | 58 | 65 | 88 => (488, "Not Acceptable Here"),
-        _ => (480, "Temporarily Unavailable"),
+        19 | 20 | 31 => (480, "Temporarily Unavailable"),
+        // chan_pjsip answers 603 when the cause has no SIP mapping.
+        _ => (603, "Decline"),
     }
 }
 
@@ -274,7 +302,32 @@ mod tests {
         assert_eq!(hangup_cause_to_sip_status(1), (404, "Not Found"));
         assert_eq!(hangup_cause_to_sip_status(34), (503, "Service Unavailable"));
         assert_eq!(hangup_cause_to_sip_status(38), (500, "Server Internal Error"));
-        assert_eq!(hangup_cause_to_sip_status(16), (480, "Temporarily Unavailable"));
-        assert_eq!(hangup_cause_to_sip_status(0), (480, "Temporarily Unavailable"));
+        // Unmapped causes (incl. 16 and 0) get 603 Decline, like chan_pjsip.
+        assert_eq!(hangup_cause_to_sip_status(16), (603, "Decline"));
+        assert_eq!(hangup_cause_to_sip_status(0), (603, "Decline"));
+        // Causes chan_pjsip maps to 480 stay 480.
+        for cause in [19, 20, 31] {
+            assert_eq!(hangup_cause_to_sip_status(cause), (480, "Temporarily Unavailable"));
+        }
+    }
+
+    #[test]
+    fn sip_status_maps_to_hangup_cause_like_asterisk() {
+        use asterisk_types::HangupCause as C;
+        let cases = [
+            (403, C::CallRejected), (404, C::UnallocatedNumber), (408, C::NoUserResponse),
+            (410, C::NumberChanged), (480, C::NoAnswer), (484, C::InvalidNumberFormat),
+            (486, C::UserBusy), (488, C::BearerCapNotAvail), (500, C::Failure),
+            (502, C::DestinationOutOfOrder), (503, C::NormalCircuitCongestion),
+            (600, C::UserBusy), (603, C::CallRejected), (604, C::UnallocatedNumber),
+            (606, C::BearerCapNotAvail), (499, C::Interworking), (599, C::NormalCircuitCongestion),
+            (699, C::Interworking),
+        ];
+        for (status, cause) in cases {
+            assert_eq!(sip_status_to_hangup_cause(status), cause, "status {status}");
+        }
+        // Causes produced above must round-trip to a sensible response.
+        assert_eq!(hangup_cause_to_sip_status(C::Failure as u32).0, 500);
+        assert_eq!(hangup_cause_to_sip_status(C::Interworking as u32).0, 500);
     }
 }

@@ -1227,7 +1227,7 @@ impl SipEventHandler {
                 // unanswered after 100 Trying forces the caller to
                 // retransmit and time out (issue #57). The status is mapped
                 // from the channel's hangup cause (486/503/...; default
-                // 480), and recording it through the transaction layer both
+                // 603), and recording it through the transaction layer both
                 // arms Timer G and makes this a no-op when a CANCEL's 487
                 // already terminated the transaction.
                 let cause = { tokio_channel.lock().await.hangup_cause as u32 };
@@ -1539,7 +1539,7 @@ impl SipEventHandler {
                     ch.hangup_cause = HangupCause::UserBusy;
                 }
                 _ if status_code >= 400 => {
-                    ch.hangup_cause = HangupCause::NormalClearing;
+                    ch.hangup_cause = crate::rfc3326::sip_status_to_hangup_cause(status_code);
                     ch.softhangup(softhangup::AST_SOFTHANGUP_DEV);
                 }
                 _ => {}

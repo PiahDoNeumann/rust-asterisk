@@ -910,6 +910,22 @@ impl asterisk_core::stasis::StasisMessage for DialEndEvent {
 // DialResult (internal)
 // ---------------------------------------------------------------------------
 
+/// Hangup cause the caller should carry when a Dial ends without an answer,
+/// mirroring app_dial.c copying the callee leg's cause onto the caller so the
+/// SIP layer can answer 486/503/... instead of a generic 480.
+fn dial_failure_cause(status: &DialStatus, leg_cause: HangupCause) -> Option<HangupCause> {
+    match status {
+        DialStatus::Busy => Some(HangupCause::UserBusy),
+        DialStatus::Congestion => Some(HangupCause::NormalCircuitCongestion),
+        DialStatus::ChanUnavail
+            if !matches!(leg_cause, HangupCause::NotDefined | HangupCause::NormalClearing) =>
+        {
+            Some(leg_cause)
+        }
+        _ => None,
+    }
+}
+
 /// Internal result of the dial wait loop.
 #[derive(Debug)]
 enum DialResult {
@@ -1312,6 +1328,17 @@ impl AppDial {
         }
 
         // Handle the result
+        // Read the first leg's cause before the arms hang the legs up.
+        let leg_cause = match legs.first() {
+            Some(leg) => {
+                let name = leg.channel.lock().await.name.clone();
+                match asterisk_core::channel_store::find_by_name(&name) {
+                    Some(sc) => sc.lock().hangup_cause,
+                    None => leg.channel.lock().await.hangup_cause,
+                }
+            }
+            None => HangupCause::NotDefined,
+        };
         let (exec_result, dial_status) = match result {
             DialResult::Answered(answered_idx) => {
                 let answer_time = Instant::now();
@@ -1482,6 +1509,10 @@ impl AppDial {
             }
         };
 
+        if let Some(cause) = dial_failure_cause(&dial_status, leg_cause) {
+            caller.hangup_cause = cause;
+        }
+
         // Publish DialEnd event for all legs (Asterisk 13+ format)
         for leg in &legs {
             let chan = leg.channel.lock().await;
@@ -1580,11 +1611,22 @@ impl AppDial {
                         // the ;1 side gets updated by the answer callback).
                         let chan = leg.channel.lock().await;
                         let chan_name = chan.name.clone();
-                        let effective_state = {
+                        // A leg whose SIP session failed (e.g. 404/503) is only
+                        // soft-hung-up by the SIP layer; treat that as Down so
+                        // the failure is seen now instead of at the Dial timeout.
+                        let (effective_state, effective_cause) = {
                             if let Some(store_chan) = asterisk_core::channel_store::find_by_name(&chan_name) {
-                                store_chan.lock().state
+                                let sc = store_chan.lock();
+                                let state = if sc.check_hangup()
+                                    && !matches!(sc.state, ChannelState::Up | ChannelState::Busy)
+                                {
+                                    ChannelState::Down
+                                } else {
+                                    sc.state
+                                };
+                                (state, sc.hangup_cause)
                             } else {
-                                chan.state
+                                (chan.state, chan.hangup_cause)
                             }
                         };
                         match effective_state {
@@ -1603,12 +1645,13 @@ impl AppDial {
                                     drop(chan);
                                     leg.state = DialLegState::Ringing;
 
-                                    // Send ringing indication to caller if appropriate
-                                    if options.has_force_ringing()
-                                        && caller.state != ChannelState::Ringing
-                                        && caller.state != ChannelState::Up
-                                    {
-                                        caller.state = ChannelState::Ringing;
+                                    // Pass the ringing on to the caller (180 for SIP),
+                                    // as app_dial does unless MOH replaces ringback.
+                                    // AppRinging is a no-op on an answered caller.
+                                    let moh = options.music_on_hold.is_some()
+                                        || options.music_on_hold_default;
+                                    if !moh && caller.state != ChannelState::Ringing {
+                                        crate::ringing::AppRinging::exec(caller, "").await;
                                     }
                                 }
                             }
@@ -1622,7 +1665,7 @@ impl AppDial {
                             }
                             ChannelState::Down => {
                                 // Channel went down - check hangup cause and forwarding
-                                let cause = chan.hangup_cause;
+                                let cause = effective_cause;
                                 let _call_forward = chan.get_variable("FORWARD_CONTEXT")
                                     .map(|s| s.to_string());
 
@@ -3352,5 +3395,26 @@ mod tests {
         assert_eq!(big_b.exten, "callee_channel");
         assert_eq!(big_b.priority, 1);
         assert_eq!(big_b.args, vec!["my_gosub_arg1", "my_gosub_arg2"]);
+    }
+
+    #[test]
+    fn test_dial_failure_cause_propagation() {
+        use asterisk_types::HangupCause as C;
+        // Busy/congestion map to fixed causes regardless of the leg's cause.
+        assert_eq!(dial_failure_cause(&DialStatus::Busy, C::NotDefined), Some(C::UserBusy));
+        assert_eq!(
+            dial_failure_cause(&DialStatus::Congestion, C::NotDefined),
+            Some(C::NormalCircuitCongestion)
+        );
+        // Unavailable propagates the leg's real cause, but not a useless one.
+        assert_eq!(
+            dial_failure_cause(&DialStatus::ChanUnavail, C::NoRouteDestination),
+            Some(C::NoRouteDestination)
+        );
+        assert_eq!(dial_failure_cause(&DialStatus::ChanUnavail, C::NotDefined), None);
+        assert_eq!(dial_failure_cause(&DialStatus::ChanUnavail, C::NormalClearing), None);
+        // Other outcomes leave the caller's cause alone.
+        assert_eq!(dial_failure_cause(&DialStatus::NoAnswer, C::UserBusy), None);
+        assert_eq!(dial_failure_cause(&DialStatus::Answer, C::UserBusy), None);
     }
 }

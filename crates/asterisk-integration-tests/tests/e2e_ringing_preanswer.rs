@@ -13,11 +13,11 @@
 //!
 //! * A: the issue's exact dialplan (`Ringing()`, `Wait`, `Answer()`) yields
 //!   `100 → 180 → 200` on the wire.
-//! * B: an unknown-app extension yields `100 → 480` (was: silence).
+//! * B: an unknown-app extension yields `100 → 603` (was: silence).
 //! * C: a pre-answer `Hangup(17)` yields `486 Busy Here` — the cause set by
 //!   the app must survive to the SIP mapping.
 //! * D: a CANCEL during ringing yields `200`-to-CANCEL + `487`, and the
-//!   dialplan abort must NOT also emit a `480` (the transaction layer
+//!   dialplan abort must NOT also emit a `603` (the transaction layer
 //!   suppresses the second final).
 //!
 //! Own integration-test binary: process-global state (pjsip config, app
@@ -211,15 +211,15 @@ async fn ringing_indicates_180_and_preanswer_abort_sends_final_response() {
     caller.send_to(a.as_bytes(), sip_local).await.unwrap();
     println!("[E2E] Answer() -> 200 OK received after 180");
 
-    // ---- B. unknown-app abort -> 480 --------------------------------------
+    // ---- B. unknown-app abort -> 603 --------------------------------------
     let inv = invite("abort-57-1", "z9hG4bK572", "300", sip_local, &offer.to_string());
     caller.send_to(inv.as_bytes(), sip_local).await.unwrap();
     expect_status(&caller, 100, Duration::from_secs(2), "scenario B").await;
     // Before the fix the channel died silently and this timed out.
-    expect_status(&caller, 480, Duration::from_secs(6), "scenario B").await;
+    expect_status(&caller, 603, Duration::from_secs(6), "scenario B").await;
     let a = ack("abort-57-1", "z9hG4bK572", "300", sip_local);
     caller.send_to(a.as_bytes(), sip_local).await.unwrap();
-    println!("[E2E] unknown-app abort -> 480 Temporarily Unavailable");
+    println!("[E2E] unknown-app abort -> 603 Decline");
 
     // ---- C. pre-answer Hangup(17) -> 486 Busy Here ------------------------
     let inv = invite("busy-57-1", "z9hG4bK573", "301", sip_local, &offer.to_string());
@@ -232,7 +232,7 @@ async fn ringing_indicates_180_and_preanswer_abort_sends_final_response() {
     caller.send_to(a.as_bytes(), sip_local).await.unwrap();
     println!("[E2E] Hangup(17) -> 486 Busy Here");
 
-    // ---- D. CANCEL during ringing -> 487, and no 480 afterwards -----------
+    // ---- D. CANCEL during ringing -> 487, and no 603 afterwards -----------
     let inv = invite("cxl-57-1", "z9hG4bK574", "202", sip_local, &offer.to_string());
     caller.send_to(inv.as_bytes(), sip_local).await.unwrap();
     expect_status(&caller, 100, Duration::from_secs(2), "scenario D").await;
@@ -271,5 +271,5 @@ async fn ringing_indicates_180_and_preanswer_abort_sends_final_response() {
             }
         }
     }
-    println!("[E2E] CANCEL during ringing -> 200 + 487, no 480 followed");
+    println!("[E2E] CANCEL during ringing -> 200 + 487, no 603 followed");
 }
