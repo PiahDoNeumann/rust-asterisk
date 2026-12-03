@@ -174,7 +174,7 @@ pub fn sip_status_to_hangup_cause(status: u16) -> asterisk_types::HangupCause {
         503 => C::NormalCircuitCongestion,
         409 => C::NormalTemporaryFailure,
         400..=499 => C::Interworking,
-        500..=599 => C::NormalCircuitCongestion,
+        501..=599 => C::NormalCircuitCongestion,
         600..=699 => C::Interworking,
         _ => C::NormalClearing,
     }
