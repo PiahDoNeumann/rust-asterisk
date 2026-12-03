@@ -4,8 +4,10 @@
 //! Return(), and StackPop() applications for dialplan subroutine calls,
 //! along with LOCAL() function support for subroutine-scoped variables.
 
+use crate::goto::label_priority;
 use crate::{DialplanApp, PbxExecResult};
 use asterisk_core::channel::Channel;
+use asterisk_core::pbx::get_global_dialplan;
 use std::collections::HashMap;
 use tracing::{debug, info, warn};
 
@@ -102,8 +104,10 @@ pub struct GoSubDest {
     pub context: Option<String>,
     /// Target extension (None = keep current).
     pub exten: Option<String>,
-    /// Target priority.
+    /// Target priority (0 when `label` is set).
     pub priority: i32,
+    /// Target priority label, resolved against the dialplan at runtime.
+    pub label: Option<String>,
     /// Arguments passed to the subroutine.
     pub arguments: Vec<String>,
 }
@@ -136,8 +140,9 @@ impl GoSubDest {
         match parts.len() {
             1 => {
                 // Just priority
-                let priority = parse_priority(parts[0].trim())?;
+                let (priority, label) = parse_priority(parts[0].trim())?;
                 Some(Self {
+                    label,
                     context: None,
                     exten: None,
                     priority,
@@ -147,8 +152,9 @@ impl GoSubDest {
             2 => {
                 // exten,priority
                 let exten = parts[0].trim();
-                let priority = parse_priority(parts[1].trim())?;
+                let (priority, label) = parse_priority(parts[1].trim())?;
                 Some(Self {
+                    label,
                     context: None,
                     exten: Some(exten.to_string()),
                     priority,
@@ -159,8 +165,9 @@ impl GoSubDest {
                 // context,exten,priority
                 let context = parts[0].trim();
                 let exten = parts[1].trim();
-                let priority = parse_priority(parts[2].trim())?;
+                let (priority, label) = parse_priority(parts[2].trim())?;
                 Some(Self {
+                    label,
                     context: if context.is_empty() {
                         None
                     } else {
@@ -180,14 +187,20 @@ impl GoSubDest {
     }
 }
 
-/// Parse a priority string. Supports integer priorities and label 'n'
-/// (next priority) as special values.
-fn parse_priority(s: &str) -> Option<i32> {
+/// Parse a priority field into `(priority, label)`: a number, `n`
+/// (next priority), or otherwise a priority label.
+fn parse_priority(s: &str) -> Option<(i32, Option<String>)> {
+    if s.is_empty() {
+        return None;
+    }
     if s.eq_ignore_ascii_case("n") {
         // 'n' means next priority -- will be resolved at runtime
-        return Some(-1);
+        return Some((-1, None));
     }
-    s.parse::<i32>().ok()
+    match s.parse::<i32>() {
+        Ok(p) => Some((p, None)),
+        Err(_) => Some((0, Some(s.to_string()))),
+    }
 }
 
 /// The GoSub() dialplan application.
@@ -223,11 +236,30 @@ impl AppGoSub {
             }
         };
 
-        // Save the current position as the return address
+        // Resolve a label first, so a bad one leaves the stack untouched.
+        let priority = match &dest.label {
+            None => dest.priority,
+            Some(label) => {
+                let context = dest.context.as_deref().unwrap_or(&channel.context);
+                let exten = dest.exten.as_deref().unwrap_or(&channel.exten);
+                match get_global_dialplan()
+                    .and_then(|dp| label_priority(&dp, context, exten, label))
+                {
+                    Some(p) => p,
+                    None => {
+                        warn!("GoSub: no label '{}' in {},{}", label, context, exten);
+                        return PbxExecResult::Failed;
+                    }
+                }
+            }
+        };
+
+        // The return address is the priority after this GoSub (app_stack.c);
+        // saving the current one made Return() re-run the GoSub forever.
         let frame = GoSubFrame {
             context: channel.context.clone(),
             exten: channel.exten.clone(),
-            priority: channel.priority,
+            priority: channel.priority + 1,
             local_variables: HashMap::new(),
             saved_variables: HashMap::new(),
             arguments: dest.arguments.clone(),
@@ -250,7 +282,7 @@ impl AppGoSub {
             channel.name,
             dest.context,
             dest.exten,
-            dest.priority,
+            priority,
             stack.depth()
         );
 
@@ -268,7 +300,7 @@ impl AppGoSub {
         if let Some(ref exten) = dest.exten {
             channel.exten = exten.clone();
         }
-        channel.priority = dest.priority;
+        channel.priority = priority;
 
         save_stack(channel, stack);
 
@@ -521,7 +553,7 @@ mod tests {
         assert_eq!(result, PbxExecResult::Success);
         assert_eq!(channel.context, "default");
         assert_eq!(channel.exten, "100");
-        assert_eq!(channel.priority, 5);
+        assert_eq!(channel.priority, 6);
         assert_eq!(channel.get_variable("GOSUB_RETVAL"), Some("42"));
     }
 
@@ -556,7 +588,7 @@ mod tests {
         AppReturn::exec(&mut channel, "");
         assert_eq!(channel.context, "default");
         assert_eq!(channel.exten, "100");
-        assert_eq!(channel.priority, 1);
+        assert_eq!(channel.priority, 2);
     }
 
     #[test]
@@ -612,5 +644,50 @@ mod tests {
         assert_eq!(result, PbxExecResult::Success);
         // Should stay at current position
         assert_eq!(channel.exten, "100");
+    }
+
+    #[test]
+    fn test_return_resumes_after_the_gosub() {
+        let mut channel = Channel::new("Test/ret");
+        channel.context = "default".to_string();
+        channel.exten = "604".to_string();
+        channel.priority = 1;
+        assert_eq!(AppGoSub::exec(&mut channel, "sub,s,1"), PbxExecResult::Success);
+        assert_eq!(AppReturn::exec(&mut channel, ""), PbxExecResult::Success);
+        assert_eq!(
+            (channel.context.as_str(), channel.exten.as_str(), channel.priority),
+            ("default", "604", 2),
+            "Return must resume after the GoSub, not re-run it"
+        );
+    }
+
+    #[test]
+    fn test_gosub_to_label() {
+        use asterisk_core::pbx::{set_global_dialplan, Dialplan, Extension, Priority};
+        let mut dp = Dialplan::new();
+        let mut ext = Extension::new("s");
+        for (n, label) in [(1, None), (2, None), (3, Some("start".to_string()))] {
+            ext.add_priority(Priority { priority: n, app: "NoOp".into(), app_data: String::new(), label });
+        }
+        dp.add_extension("gosub_label_ctx", ext);
+        set_global_dialplan(std::sync::Arc::new(dp));
+
+        let mut channel = Channel::new("Test/label");
+        channel.context = "default".to_string();
+        channel.exten = "100".to_string();
+        channel.priority = 1;
+        assert_eq!(
+            AppGoSub::exec(&mut channel, "gosub_label_ctx,s,start(a)"),
+            PbxExecResult::Success
+        );
+        assert_eq!((channel.exten.as_str(), channel.priority), ("s", 3));
+        assert_eq!(channel.get_variable("ARG1"), Some("a"));
+
+        // Unknown label fails without moving the channel or pushing a frame.
+        assert_eq!(AppGoSub::exec(&mut channel, "gosub_label_ctx,s,nope"), PbxExecResult::Failed);
+        assert_eq!(channel.priority, 3);
+        assert_eq!(AppReturn::exec(&mut channel, ""), PbxExecResult::Success);
+        assert_eq!((channel.exten.as_str(), channel.priority), ("100", 2));
+        assert_eq!(AppReturn::exec(&mut channel, ""), PbxExecResult::Failed);
     }
 }
