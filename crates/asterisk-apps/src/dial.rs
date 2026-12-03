@@ -917,12 +917,23 @@ fn dial_failure_cause(status: &DialStatus, leg_cause: HangupCause) -> Option<Han
     match status {
         DialStatus::Busy => Some(HangupCause::UserBusy),
         DialStatus::Congestion => Some(HangupCause::NormalCircuitCongestion),
+        DialStatus::NoAnswer if leg_cause == HangupCause::NoAnswer => Some(leg_cause),
         DialStatus::ChanUnavail
             if !matches!(leg_cause, HangupCause::NotDefined | HangupCause::NormalClearing) =>
         {
             Some(leg_cause)
         }
         _ => None,
+    }
+}
+
+/// DIALSTATUS when every leg failed without being busy or congested. Like
+/// app_dial's `handle_cause`, a "no answer" cause does not count as unavailable.
+fn unavailable_status(leg_cause: HangupCause) -> DialStatus {
+    if leg_cause == HangupCause::NoAnswer {
+        DialStatus::NoAnswer
+    } else {
+        DialStatus::ChanUnavail
     }
 }
 
@@ -1495,7 +1506,7 @@ impl AppDial {
             DialResult::AllUnavailable => {
                 info!("Dial: all destinations unavailable");
                 Self::hangup_all_legs(&mut legs).await;
-                (PbxExecResult::Success, DialStatus::ChanUnavail)
+                (PbxExecResult::Success, unavailable_status(leg_cause))
             }
             DialResult::Timeout => {
                 info!("Dial: timeout reached, no answer");
@@ -3415,6 +3426,13 @@ mod tests {
         assert_eq!(dial_failure_cause(&DialStatus::ChanUnavail, C::NormalClearing), None);
         // Other outcomes leave the caller's cause alone.
         assert_eq!(dial_failure_cause(&DialStatus::NoAnswer, C::UserBusy), None);
+        // Callee 480: NOANSWER, and the caller still gets cause 19.
+        assert_eq!(unavailable_status(C::NoAnswer), DialStatus::NoAnswer);
+        assert_eq!(unavailable_status(C::CallRejected), DialStatus::ChanUnavail);
+        assert_eq!(
+            dial_failure_cause(&DialStatus::NoAnswer, C::NoAnswer),
+            Some(C::NoAnswer)
+        );
         assert_eq!(dial_failure_cause(&DialStatus::Answer, C::UserBusy), None);
     }
 }

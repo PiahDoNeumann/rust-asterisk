@@ -17,7 +17,7 @@ use crate::channel::softhangup;
 use crate::pbx::app_registry::APP_REGISTRY;
 use crate::pbx::substitute::substitute_variables;
 use crate::pbx::{Dialplan, PbxResult};
-use asterisk_types::HangupCause;
+use asterisk_types::{ChannelState, HangupCause};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -315,6 +315,22 @@ pub async fn pbx_run(
             }
         }
 
+        // Auto fallthrough, as in `__ast_pbx_run`: an unanswered channel that
+        // runs out of dialplan after a failed Dial gets busy or congestion,
+        // not the cause the callee returned.
+        if found && !error {
+            let mut chan = channel.lock().await;
+            if chan.state != ChannelState::Up {
+                match chan.get_variable("DIALSTATUS") {
+                    Some("BUSY") => chan.hangup_cause = HangupCause::UserBusy,
+                    Some("CHANUNAVAIL" | "CONGESTION") => {
+                        chan.hangup_cause = HangupCause::NormalCircuitCongestion
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         break;
     }
 
@@ -559,6 +575,50 @@ mod tests {
 
         let result = pbx_run(ch, dp).await;
         assert_eq!(result, PbxRunResult::Failed);
+    }
+
+    #[derive(Debug)]
+    struct FailedDialApp;
+
+    #[async_trait::async_trait]
+    impl DialplanApp for FailedDialApp {
+        fn name(&self) -> &str {
+            "FailedDial"
+        }
+
+        async fn execute(&self, channel: &mut Channel, args: &str) -> PbxResult {
+            channel.set_variable("DIALSTATUS", args);
+            channel.hangup_cause = HangupCause::UnallocatedNumber;
+            PbxResult::Success
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fallthrough_cause_follows_dialstatus() {
+        APP_REGISTRY.register(Arc::new(FailedDialApp));
+
+        for (status, expected) in [
+            ("BUSY", HangupCause::UserBusy),
+            ("CHANUNAVAIL", HangupCause::NormalCircuitCongestion),
+            ("CONGESTION", HangupCause::NormalCircuitCongestion),
+            ("NOANSWER", HangupCause::UnallocatedNumber),
+        ] {
+            let mut ext = Extension::new("s");
+            ext.add_priority(Priority {
+                priority: 1,
+                app: "FailedDial".to_string(),
+                app_data: status.to_string(),
+                label: None,
+            });
+            let mut ctx = Context::new("default");
+            ctx.add_extension(ext);
+            let mut dp = Dialplan::new();
+            dp.add_context(ctx);
+
+            let ch = Arc::new(Mutex::new(Channel::new("Test/fallthrough")));
+            pbx_run(ch.clone(), Arc::new(dp)).await;
+            assert_eq!(ch.lock().await.hangup_cause, expected, "{status}");
+        }
     }
 
     #[tokio::test]
