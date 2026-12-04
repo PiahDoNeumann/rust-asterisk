@@ -12,6 +12,7 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 
 /// Authentication credentials for ARI access.
 #[derive(Debug, Clone)]
@@ -300,21 +301,33 @@ impl AriServer {
     pub fn authenticate(&self, auth: &AriAuth) -> AriResult<String> {
         match auth {
             AriAuth::Basic { username, password } => {
+                // Constant-time compares, evaluated for every user, so timing
+                // reveals neither a valid username nor a password prefix.
+                let mut found: Option<&AriUser> = None;
                 for user in &self.config.users {
-                    if user.username == *username && user.password == *password {
-                        return Ok(username.clone());
+                    let ok = user.username.as_bytes().ct_eq(username.as_bytes())
+                        & user.password.as_bytes().ct_eq(password.as_bytes());
+                    if bool::from(ok) && found.is_none() {
+                        found = Some(user);
                     }
                 }
-                Err(AriErrorKind::Unauthorized)
+                found
+                    .map(|u| u.username.clone())
+                    .ok_or(AriErrorKind::Unauthorized)
             }
             AriAuth::ApiKey(key) => {
                 // API keys are matched against configured user passwords
+                let mut found: Option<&AriUser> = None;
                 for user in &self.config.users {
-                    if user.password == *key {
-                        return Ok(user.username.clone());
+                    if bool::from(user.password.as_bytes().ct_eq(key.as_bytes()))
+                        && found.is_none()
+                    {
+                        found = Some(user);
                     }
                 }
-                Err(AriErrorKind::Unauthorized)
+                found
+                    .map(|u| u.username.clone())
+                    .ok_or(AriErrorKind::Unauthorized)
             }
         }
     }
