@@ -1331,16 +1331,9 @@ fn load_ari_conf(
     let mut pretty_print = false;
 
     if !ari_path.exists() {
-        info!(
-            "No ari.conf found at {}, ARI will use defaults",
-            ari_path.display()
-        );
-        // Add a default user so ARI is accessible
-        users.push(asterisk_ari::server::AriUser {
-            username: "asterisk".to_string(),
-            password: "asterisk".to_string(),
-            read_only: false,
-        });
+        info!("No ari.conf found at {}, ARI disabled", ari_path.display());
+        // Never fabricate credentials: no config means no users, so ARI stays off.
+        ari_enabled = false;
         let config = asterisk_ari::AriConfig {
             enabled: ari_enabled,
             bind_address: format!("{}:{}", http_bind_addr, http_port),
@@ -1355,12 +1348,8 @@ fn load_ari_conf(
     let content = match std::fs::read_to_string(&ari_path) {
         Ok(c) => c,
         Err(e) => {
-            warn!("Could not read ari.conf: {}, using defaults", e);
-            users.push(asterisk_ari::server::AriUser {
-                username: "asterisk".to_string(),
-                password: "asterisk".to_string(),
-                read_only: false,
-            });
+            warn!("Could not read ari.conf: {}, ARI disabled", e);
+            ari_enabled = false;
             let config = asterisk_ari::AriConfig {
                 enabled: ari_enabled,
                 bind_address: format!("{}:{}", http_bind_addr, http_port),
@@ -1460,13 +1449,10 @@ fn load_ari_conf(
         });
     }
 
-    // If no users were found, add default
-    if users.is_empty() {
-        users.push(asterisk_ari::server::AriUser {
-            username: "asterisk".to_string(),
-            password: "asterisk".to_string(),
-            read_only: false,
-        });
+    // Never fabricate credentials: ARI enabled with no users stays off.
+    if ari_enabled && users.is_empty() {
+        warn!("ari.conf: ARI enabled but no users configured; disabling ARI");
+        ari_enabled = false;
     }
 
     info!(
@@ -3156,5 +3142,48 @@ mod tests {
             manager_bind_addr(&config),
             SocketAddr::from(([127, 0, 0, 1], 65000))
         );
+    }
+
+    /// Issue #131: no ari.conf must not fabricate asterisk/asterisk; ARI is disabled.
+    #[test]
+    fn ari_without_conf_is_disabled_with_no_users() {
+        let dir = test_dir("ari-missing");
+        let (enabled, cfg) = load_ari_conf(dir.to_str().unwrap(), "127.0.0.1", 8088);
+        assert!(!enabled);
+        assert!(!cfg.enabled);
+        assert!(cfg.users.is_empty());
+    }
+
+    /// Issue #131: ari.conf enabled but with no user sections → disabled, no default user.
+    #[test]
+    fn ari_enabled_without_users_is_disabled() {
+        let dir = test_dir("ari-nousers");
+        std::fs::write(dir.join("ari.conf"), "[general]
+enabled = yes
+").unwrap();
+        let (enabled, cfg) = load_ari_conf(dir.to_str().unwrap(), "127.0.0.1", 8088);
+        assert!(!enabled);
+        assert!(!cfg.enabled);
+        assert!(cfg.users.is_empty());
+    }
+
+    #[test]
+    fn ari_enabled_with_user_stays_enabled() {
+        let dir = test_dir("ari-user");
+        std::fs::write(
+            dir.join("ari.conf"),
+            "[general]
+enabled = yes
+
+[app]
+type = user
+password = pw
+",
+        )
+        .unwrap();
+        let (enabled, cfg) = load_ari_conf(dir.to_str().unwrap(), "127.0.0.1", 8088);
+        assert!(enabled);
+        assert_eq!(cfg.users.len(), 1);
+        assert_eq!(cfg.users[0].username, "app");
     }
 }
